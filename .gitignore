@@ -1,0 +1,13 @@
+.build/
+.DS_Store
+.swiftpm/
+DerivedData/
+*.xcuserdata
+DerivedData.noindex/
+dist/
+
+# Keys and certificates never go in
+*.p8
+*.p12
+*.cer
+*.provisionprofile

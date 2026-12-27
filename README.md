@@ -1,0 +1,91 @@
+# Shipyard
+
+Your agent writes the app. Shipyard gets it to TestFlight.
+
+It's a Mac app and a command line tool for people building iPhone and iPad apps with Claude Code, Codex or another agent. Press Ship, or let the agent run `shipyard ship`. Either way you watch the same build in the same window.
+
+![Shipyard showing build 55 of a sample app, ready to ship](docs/shipyard.png)
+
+Each ship runs in a clean copy of your branch, so what you're editing is never touched:
+
+1. **Tests** on a simulator. A test that fails is tried once more.
+2. **Archive**, signed for the App Store.
+3. **Upload** to App Store Connect.
+4. **Processing** and **Beta App Review**, watched until Apple is done.
+5. **TestFlight.** The build goes to your testers.
+
+If a step fails, Shipyard says why, and Retry skips what already passed.
+
+## What you need
+
+- A Mac with macOS 15 or later, and Xcode, opened once.
+- A paid [Apple Developer](https://developer.apple.com/programs/) account.
+- Your app in a git repo, pushed to a remote named `origin`. Shipyard ships what's pushed, not what's on your disk.
+
+## Install
+
+Download [Shipyard.dmg](https://github.com/danromero/shipyard/releases/latest/download/Shipyard.dmg), open it and drag Shipyard to Applications.
+
+Or build it yourself, which also installs the `shipyard` command if you have Homebrew:
+
+```sh
+git clone https://github.com/danromero/shipyard && cd shipyard
+./install.sh
+```
+
+## First build
+
+You do the Apple parts once. They take a browser and can't be scripted.
+
+1. **Create the app at Apple.** In [App Store Connect](https://appstoreconnect.apple.com/apps) → Apps, press + and choose your bundle ID. If it isn't listed, register it under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) first.
+2. **Add a tester group.** In the app's TestFlight tab, make an internal group with automatic distribution on, and add yourself. Internal testers don't wait for Apple's review.
+3. **Make a key.** In App Store Connect → Users and Access → Integrations → App Store Connect API, generate a **team** key with the **Admin** role. Other roles can't sign. Download the `.p8` file and keep a copy, because Apple offers it once. Note the issuer ID above the list of keys.
+4. **Connect the key.** Open Shipyard, press Connect and give it the file and the issuer ID. The key stays on your Mac ([details](SECURITY.md)).
+5. **Choose your app's folder.** Shipyard reads the Xcode project and lists only what's left to fix, such as a missing team.
+6. **Press Add App.** That writes `release.json` to the repo. Commit and push it, so your agent and other Macs ship the same way.
+7. **Try Build → Dry Run.** It tests, archives and signs without uploading, so it finds a wrong key or team early. Then press Ship.
+
+If Apple asks about encryption after the first upload, answer it in TestFlight and press Retry.
+
+## Use it with an agent
+
+Tell your agent:
+
+> Set up Shipyard for this app and do a dry run. Follow https://github.com/danromero/shipyard/blob/main/AGENTS.md
+
+That guide covers install, setup, shipping and fixing failures from the command line. For later sessions, paste this into your repo's `CLAUDE.md` or `AGENTS.md`:
+
+```md
+Ship to TestFlight with the `shipyard` command. It ships what's pushed, so commit and push first, and ask me before `shipyard ship .` or `shipyard retry .`. Guide: https://github.com/danromero/shipyard/blob/main/AGENTS.md
+```
+
+## How it ships
+
+The sliders button in the toolbar sets these for each app:
+
+| | |
+| --- | --- |
+| **After it ships** | Push the new build number, open a pull request (needs the [GitHub CLI](https://cli.github.com)), tag the commit, or leave git alone |
+| **Tests** | Every build, or skip |
+| **Testers** | The TestFlight group |
+
+`release.json` can also run your own commands: `hooks.archiveCheckCommand` before the upload, and `hooks.postLiveCommand` once a build is live.
+
+## Left out on purpose
+
+- **App Store releases.** Shipyard stops at TestFlight.
+- **A build server.** It uses your Mac and your Xcode.
+- **Mac, Watch and TV apps** on their own. iPhone and iPad only, with their extensions.
+
+## Working on it
+
+This is a starting point. Change what you like, or ask your agent to.
+
+```sh
+swift test
+scripts/screens.sh /tmp/shots    # every screen from sample data, light and dark
+```
+
+`Sources/ShipyardCore` is the engine, `Sources/Shipyard` the app, and `Sources/ShipyardCLI` the command line. `release.json` is `AppEntry` in `AppConfig.swift`.
+
+[MIT](LICENSE)
