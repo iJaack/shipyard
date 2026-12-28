@@ -233,18 +233,26 @@ public enum GitQueue {
         }.sorted { $0.build.number > $1.build.number }
     }
 
+    // Git emits repo-relative names. Remove redundant separators and dot components
+    // without resolving symlinks or guessing what a parent traversal refers to.
+    static func gitPath(_ path: String) -> String {
+        guard !path.hasPrefix("/") else { return path }
+        return path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+    }
+
     /// The queue as of the requested revision, with a fixed number of git calls.
     static func snapshot(for app: AppEntry, at revision: String, runStoreBase: URL = RunStore.defaultBaseDirectory) throws -> QueueSnapshot {
         // Another fetch can advance origin while we read the queue or wait for Apple.
         let ref = try runGit(in: app.repoPath, ["rev-parse", "--verify", "\(revision)^{commit}"])
         let commit = try runGit(in: app.repoPath, ["rev-parse", "--short", ref])
 
-        let xcconfigText = app.xcconfig.isEmpty
-            ? ""
-            : ((try? runGit(in: app.repoPath, ["show", "\(ref):\(app.xcconfig)"])) ?? "")
-        let pbxprojPath = "\(app.project)/project.pbxproj"
-        let pbxprojText = (try? runGit(in: app.repoPath, ["show", "\(ref):\(pbxprojPath)"])) ?? ""
-        let specText = app.buildNumberFile.flatMap { try? runGit(in: app.repoPath, ["show", "\(ref):\($0)"]) } ?? ""
+        func readBuildFile(_ path: String) -> String {
+            guard !path.isEmpty else { return "" }
+            return (try? runGit(in: app.repoPath, ["show", "\(ref):\(gitPath(path))"])) ?? ""
+        }
+        let xcconfigText = readBuildFile(app.xcconfig)
+        let pbxprojText = readBuildFile("\(app.project)/project.pbxproj")
+        let specText = app.buildNumberFile.map(readBuildFile) ?? ""
         let xcconfigBuild = parseBuildNumber(xcconfigText)
         let specBuild = parseBuildNumber(specText)
         // Repos Shipyard doesn't commit to keep their history in tags, or in this Mac's run records.
@@ -375,7 +383,7 @@ public enum GitQueue {
         for app: AppEntry, at ref: String, build: Int, config: String?, spec: String?, runStoreBase: URL
     ) throws -> String {
         let subject = "Upload TestFlight build \(build)"
-        let path = config ?? spec ?? "\(app.project)/project.pbxproj"
+        let path = gitPath(config ?? spec ?? "\(app.project)/project.pbxproj")
         let upload = try runGit(in: app.repoPath, [
             "log", "-1", "--format=%H%n%s%n%(trailers:key=Shipyard-Archive,key=Shipyard-Queue-Base)",
             "--grep=^\(subject)$", ref, "--", path,

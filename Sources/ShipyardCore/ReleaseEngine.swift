@@ -761,18 +761,12 @@ public enum ReleaseEngine {
         let message = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%B", String(bump)])
         guard message == base + "\n" + GitQueue.uploadMessage(build: build, archive: base, previousBase: "") else { return false }
         let changed = try GitQueue.changedPaths(in: repo, from: base, to: String(bump))
-        // Git emits repo-relative names. Remove redundant separators and dot components
-        // without resolving symlinks or guessing what a parent traversal refers to.
-        func gitPath(_ path: String) -> String {
-            guard !path.hasPrefix("/") else { return path }
-            return path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
-        }
-        let buildFiles = Set([app.project + "/project.pbxproj", app.xcconfig, app.buildNumberFile ?? ""].map(gitPath))
+        let buildFiles = Set([app.project + "/project.pbxproj", app.xcconfig, app.buildNumberFile ?? ""].map(GitQueue.gitPath))
         guard !changed.isEmpty, changed.allSatisfy(buildFiles.contains) else { return false }
         if commits.count == 2, let path = app.hooks?.latestJsonPath {
             let offer = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%s", tip])
             let changed = try GitQueue.changedPaths(in: repo, from: String(bump), to: tip)
-            return offer == "\(bump)\nOffer TestFlight build \(build)" && changed == [gitPath(path)]
+            return offer == "\(bump)\nOffer TestFlight build \(build)" && changed == [GitQueue.gitPath(path)]
         }
         return commits.count == 1
     }

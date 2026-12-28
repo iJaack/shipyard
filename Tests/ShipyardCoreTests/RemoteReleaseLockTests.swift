@@ -287,18 +287,17 @@ func publishedBuildBumpRecognizesUnicodePathsAndRejectsUnrelatedChanges(relative
     let latest = "公開/latest.json"
     let config = "apple/Build.xcconfig"
     let spec = "apple/project.yml"
-    app.xcconfig = relativeDots ? "./" + config : config
+    app.xcconfig = relativeDots ? "apple/./Build.xcconfig" : config
     app.buildNumberFile = relativeDots ? "apple/./project.yml" : spec
-    if relativeDots { app.project = "./apple//東京.xcodeproj" }
+    if relativeDots { app.project = "apple//東京.xcodeproj" }
     app.hooks = HooksConfig(latestJsonPath: relativeDots ? "./公開/./latest.json" : latest)
     try repo.write(projectFile, "CURRENT_PROJECT_VERSION = 4;")
     let base = try repo.commit("Add sample app")
 
     func isPublished() throws -> Bool {
-        let snapshot = QueueSnapshot(
-            lastBuild: 5, nextBuild: 6, version: "1.0", commit: try repo.git(["rev-parse", "HEAD"]),
-            changes: [], internalCommits: 0, suggestedTheme: "", queueBase: base
-        )
+        let snapshot = try GitQueue.snapshot(for: app, at: "HEAD", runStoreBase: URL(fileURLWithPath: repo.path))
+        #expect(snapshot.lastBuild == 5)
+        #expect(snapshot.queueBase == base)
         return try ReleaseEngine.hasPublishedBuildBump(for: app, snapshot: snapshot)
     }
 
