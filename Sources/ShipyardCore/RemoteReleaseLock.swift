@@ -47,15 +47,29 @@ struct RemoteReleaseLock: Sendable {
                 guard try await singleOrigin(in: repo, until: deadline) == origin else {
                     throw Failure("Origin changed while waiting for the release lock. Check the repository before shipping.")
                 }
+                try Task.checkCancellation()
                 let result: GitResult
                 do {
-                    result = try await git(in: repo, pushArguments(ref: ref, expected: "", update: tip), until: deadline)
+                    // The remote can accept the ref before Git exits. Let the bounded
+                    // push settle so cancellation cannot strand an unclaimed lock.
+                    result = try await Task.detached {
+                        try await git(in: repo, pushArguments(ref: ref, expected: "", update: tip), until: deadline)
+                    }.value
                 } catch {
                     onWait("Could not confirm creation of release lock \(ref) at \(tip). Check origin before shipping.")
                     throw error
                 }
                 if result.status == 0 {
-                    return Self(ref: ref, tip: tip, waited: waited, repo: repo, origin: origin)
+                    let lock = Self(ref: ref, tip: tip, waited: waited, repo: repo, origin: origin)
+                    if Task.isCancelled {
+                        do {
+                            try await Task.detached { try await lock.release() }.value
+                        } catch {
+                            throw Failure("Could not confirm release lock cleanup after cancellation. Check \(ref) at \(tip) on origin. \(error.localizedDescription)")
+                        }
+                        throw CancellationError()
+                    }
+                    return lock
                 }
                 let statuses = result.output.split(separator: "\n")
                 let rejection = "!\t\(tip):\(ref)\t"

@@ -45,8 +45,8 @@ private struct ReleaseOrigin {
         bare.remove()
     }
 
-    func hook(_ script: String) throws {
-        let path = "origin.git/hooks/pre-receive"
+    func hook(_ script: String, named name: String = "pre-receive") throws {
+        let path = "origin.git/hooks/\(name)"
         try bare.write(path, "#!/bin/sh\n" + script)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bare.path + "/" + path)
     }
@@ -159,6 +159,34 @@ private struct ReleaseOrigin {
         try await RemoteReleaseLock.acquire(for: fixture.entry)
     }
     #expect(try fixture.remoteRef(owner.ref).isEmpty)
+}
+
+@Test func cancellingAfterRemoteLockCreationReleasesTheLock() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    // Hold the create push after receive-pack updates the ref but before Git returns.
+    try fixture.hook("""
+        read old new ref
+        case "$old" in *[!0]*) exit 0;; esac
+        touch created
+        for attempt in $(seq 1 200); do
+            test -f resume && exit 0
+            sleep 0.05
+        done
+        """, named: "post-receive")
+    let ref = "refs/heads/shipyard/release-lock/1"
+    let acquisition = Task { try await RemoteReleaseLock.acquire(for: fixture.entry) }
+    let marker = fixture.bare.path + "/origin.git/created"
+    let deadline = ContinuousClock().now + .seconds(10)
+    while !FileManager.default.fileExists(atPath: marker), ContinuousClock().now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(FileManager.default.fileExists(atPath: marker))
+    #expect(try !fixture.remoteRef(ref).isEmpty)
+    acquisition.cancel()
+    try fixture.bare.write("origin.git/resume", "")
+    await #expect(throws: CancellationError.self) { try await acquisition.value }
+    #expect(try fixture.remoteRef(ref).isEmpty)
 }
 
 @Test func coordinatedShipRetryAndResumeFailBeforePlanningWhenOriginDeniesOwnership() async throws {

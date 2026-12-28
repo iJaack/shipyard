@@ -218,3 +218,42 @@ func resumedUploadUsesOriginalArchiveEvenWhenRunStartedLater(legacy: Bool) throw
     #expect(state.titleBuild == 65)
     #expect(state.statusLine == "1 queued")
 }
+
+@Test func skippedDuplicateDoesNotAttributeAnotherMacsUploadToLocalArchive() throws {
+    let repo = try TestRepo()
+    defer { repo.remove() }
+    try repo.write("apple/App.swift", "// local archive")
+    let archive = try repo.commit("Archive locally")
+    try repo.write("apple/App.swift", "// shipped elsewhere")
+    let tip = try repo.commit("Ship on the other Mac")
+    let store = URL(fileURLWithPath: repo.path).appendingPathComponent(".git/runs-test")
+    let run = try RunStore.startRun(
+        appName: repo.entry.name, repoPath: repo.path, mode: .ship, source: "cli",
+        buildNumber: 63, commit: tip, base: store
+    )
+    run.noteArchived(commit: archive, build: 63)
+    _ = ReleaseEngine.recordDuplicate(run, build: 63, version: "1.0", commit: tip, message: "Already live")
+    run.finish(status: .succeeded)
+    #expect(run.record.completedSteps.contains(.upload))
+    #expect(run.record.archivedCommit == nil)
+    #expect(run.record.archivedBuild == nil)
+    #expect(GitQueue.uploadedSource(for: repo.entry, build: 63, at: tip, runStoreBase: store) == nil)
+}
+
+@Test func refreshedPathsBelongToReleaseWorktree() throws {
+    let repo = try TestRepo()
+    defer { repo.remove() }
+    try repo.write("apple/Sample.xcodeproj/project.pbxproj", "CURRENT_PROJECT_VERSION = 1;")
+    try repo.write("e.plist", "")
+    let old = try repo.commit("Original checkout")
+    var pushed = repo.entry
+    pushed.xcconfig = "apple/New.xcconfig"
+    try repo.write(pushed.xcconfig, "CURRENT_PROJECT_VERSION = 2")
+    let revision = try repo.commit("Move config while waiting")
+    try repo.git(["checkout", "-q", old])
+    let path = try GitQueue.prepareWorktree(for: pushed, at: revision)
+    #expect(throws: Error.self) { try ReleaseEngine.verifyConfigPaths(entry: pushed) }
+    try ReleaseEngine.verifyConfigPaths(entry: pushed, in: path)
+    pushed.xcconfig = "missing.xcconfig"
+    #expect(throws: Error.self) { try ReleaseEngine.verifyConfigPaths(entry: pushed, in: path) }
+}

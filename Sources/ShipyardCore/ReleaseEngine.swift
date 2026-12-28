@@ -217,7 +217,7 @@ public enum ReleaseEngine {
             currentStep = .preflight
             active.beginStep(.preflight, detail: "Refreshing git and checking App Store Connect")
             emitPhase(.testing, "Preflight: checking git and App Store Connect…", 2, 0)
-            try verifyConfigPaths(entry: entry)
+            if entry.coordinateReleases != true || mode == .dryRun { try verifyConfigPaths(entry: entry) }
             var uploadKey = try UploadKey.find(issuerId: entry.asc.issuerId)
             emit(UploadKey.summary(uploadKey))
             var releaseEntry = entry
@@ -239,7 +239,6 @@ public enum ReleaseEngine {
                     }
                     releaseEntry = pushed
                     options.skipTests = requested.skipTests || pushed.skipsTests
-                    if pushed != entry { try verifyConfigPaths(entry: pushed) }
                     if pushed.asc.issuerId != entry.asc.issuerId {
                         uploadKey = try UploadKey.find(issuerId: pushed.asc.issuerId)
                         emit(UploadKey.summary(uploadKey))
@@ -269,12 +268,7 @@ public enum ReleaseEngine {
                try await asc.isLive(buildNumber: shipped, version: options.versionOverride ?? snap.version, group: preflight) {
                 let version = options.versionOverride ?? snap.version
                 let message = "Build \(shipped) (\(version)) is already live in \(releaseEntry.asc.betaGroup)."
-                let skipped = Set(RunStep.allCases.filter { $0 != .preflight })
-                let plan = ReleasePlan(buildNumber: shipped, version: version, skipped: skipped, notes: [message])
-                active.notePlan(plan)
-                active.updateBuildInfo(buildNumber: shipped, version: version, commit: snap.commit)
-                active.completeStep(.preflight, detail: message)
-                for step in RunStep.allCases where skipped.contains(step) { active.skipStep(step, detail: message) }
+                let plan = recordDuplicate(active, build: shipped, version: version, commit: snap.commit, message: message)
                 observer.onSnapshot(snap)
                 observer.onPlan(plan)
                 emit(message)
@@ -349,6 +343,9 @@ public enum ReleaseEngine {
                 ) { _ in }
                 emit("Generated \(activeEntry.project) from \(spec)")
             }
+            // The refreshed manifest can reference paths absent from the waiting checkout.
+            // XcodeGen projects and local signing settings are only available here.
+            if remoteLock != nil { try verifyConfigPaths(entry: activeEntry, in: worktree) }
             active.completeStep(.worktree, detail: worktree)
 
             let projFull = (worktree as NSString).appendingPathComponent(activeEntry.project)
@@ -899,7 +896,20 @@ public enum ReleaseEngine {
         ])
     }
 
-    private static func verifyConfigPaths(entry: AppEntry) throws {
+    static func recordDuplicate(_ active: ActiveRun, build: Int, version: String, commit: String, message: String) -> ReleasePlan {
+        // A previous local archive is not evidence of what the other Mac uploaded.
+        active.noteArchived(commit: nil, build: nil)
+        let skipped = Set(RunStep.allCases.filter { $0 != .preflight })
+        let plan = ReleasePlan(buildNumber: build, version: version, skipped: skipped, notes: [message])
+        active.notePlan(plan)
+        active.updateBuildInfo(buildNumber: build, version: version, commit: commit)
+        active.completeStep(.preflight, detail: message)
+        for step in RunStep.allCases where skipped.contains(step) { active.skipStep(step, detail: message) }
+        return plan
+    }
+
+    static func verifyConfigPaths(entry: AppEntry, in worktree: String? = nil) throws {
+        let root = (worktree ?? entry.repoPath) as NSString
         let fm = FileManager.default
         var required: [(String, String)] = [("project", entry.project)]
         if !entry.exportOptions.isEmpty { required.append(("exportOptions", entry.exportOptions)) }
@@ -909,7 +919,7 @@ public enum ReleaseEngine {
             required.append(("xcconfig", entry.xcconfig))
         }
         for (label, rel) in required {
-            let full = (entry.repoPath as NSString).appendingPathComponent(rel)
+            let full = root.appendingPathComponent(rel)
             guard fm.fileExists(atPath: full) else {
                 throw NSError(domain: "Shipyard", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "Missing \(label) at \(full)"
@@ -917,7 +927,7 @@ public enum ReleaseEngine {
             }
         }
         if let latestRel = entry.hooks?.latestJsonPath {
-            let full = (entry.repoPath as NSString).appendingPathComponent(latestRel)
+            let full = root.appendingPathComponent(latestRel)
             guard fm.fileExists(atPath: full) else {
                 throw NSError(domain: "Shipyard", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "Missing latestJsonPath at \(full)"
