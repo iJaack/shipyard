@@ -741,8 +741,11 @@ public enum ReleaseEngine {
     static func publishedBuild(for app: AppEntry, snapshot: QueueSnapshot, lock: RemoteReleaseLock, plan: ReleasePlan) async throws -> Int? {
         let build = snapshot.lastBuild
         guard build > 0 else { return nil }
-        // A run continuing an existing upload can only be satisfied by that exact build.
-        if plan.skipped.contains(.upload), plan.buildNumber != build { return nil }
+        if plan.skipped.contains(.upload) {
+            // A continuation can only be satisfied by its exact build. In pull request
+            // mode the tag is pushed first, so the branch can still need publication.
+            if plan.buildNumber != build || app.afterShip == .pullRequest { return nil }
+        }
         if snapshot.queueBase == snapshot.sourceCommit,
            try await lock.publishedTag(build: build, at: snapshot.sourceCommit) {
             return build

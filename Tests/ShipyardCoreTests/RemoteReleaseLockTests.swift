@@ -8,7 +8,7 @@ private struct ReleaseOrigin {
     let bare: TestRepo
     let entry: AppEntry
 
-    init(mode: ReleaseCoordination = .branch) throws {
+    init(mode: ReleaseCoordination = .branch, afterShip: AfterShip? = nil) throws {
         source = try TestRepo()
         checkout = try TestRepo()
         bare = try TestRepo()
@@ -16,6 +16,7 @@ private struct ReleaseOrigin {
         let remote = bare.path + "/origin.git"
         var config = source.entry
         config.coordinateReleases = mode
+        config.afterShip = afterShip
         config.repoPath = "."
         let manifest = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         try source.write("release.json", manifest)
@@ -273,6 +274,50 @@ func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCo
     try repo.git(["push", "-q", "origin", "refs/tags/testflight/6"])
     #expect(try await lock.publishedTag(build: 6, at: newer))
     #expect(try await lock.publishedTag(build: 6, at: initial) == false)
+    try await lock.release()
+}
+
+@Test func publishedTestFlightTagDoesNotSkipPendingPullRequestPush() async throws {
+    let fixture = try ReleaseOrigin(afterShip: .pullRequest)
+    defer { fixture.remove() }
+    let entry = fixture.peer
+    let source = try GitQueue.releaseRevision(for: fixture.entry)
+    let build = 5
+    try ReleaseEngine.pushTag(build: build, at: source, from: fixture.source.path)
+    #expect(try fixture.remoteRef("refs/heads/shipyard/build-\(build)").isEmpty)
+
+    let lock = try await RemoteReleaseLock.acquire(for: entry)
+    let snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
+    #expect(snap.lastBuild == build)
+    #expect(snap.queueBase == snap.sourceCommit)
+    let fresh = try ReleaseEngine.plan(
+        mode: .ship, options: ReleaseOptions(), snapshot: snap, ascLatest: build,
+        isAscLatestRejected: false, previous: nil, archiveExists: false
+    )
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: fresh) == build)
+
+    let previous = RunRecord(
+        id: "push-failed", appName: entry.name, repoPath: entry.repoPath, mode: .ship, status: .failed,
+        source: "cli", buildNumber: build, version: snap.version, commit: snap.commit,
+        completedSteps: [.tests, .archive, .upload, .distribute, .hooks], failedStep: .push, logPath: ""
+    )
+    let retry = try ReleaseEngine.plan(
+        mode: .ship, options: ReleaseOptions(retryFailedRun: true), snapshot: snap, ascLatest: build,
+        isAscLatestRejected: false, previous: previous, archiveExists: false
+    )
+    let resume = try ReleaseEngine.plan(
+        mode: .resume, options: ReleaseOptions(resumeBuildNumber: build), snapshot: snap, ascLatest: build,
+        isAscLatestRejected: false, previous: previous, archiveExists: false
+    )
+    var tagOnly = entry
+    tagOnly.afterShip = .tag
+    for continuation in [retry, resume] {
+        #expect(continuation.buildNumber == build)
+        #expect(continuation.skipped.contains(.upload))
+        #expect(!continuation.skipped.contains(.push))
+        #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: continuation) == nil)
+        #expect(try await ReleaseEngine.publishedBuild(for: tagOnly, snapshot: snap, lock: lock, plan: continuation) == build)
+    }
     try await lock.release()
 }
 
