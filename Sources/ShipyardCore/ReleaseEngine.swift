@@ -759,13 +759,13 @@ public enum ReleaseEngine {
         guard (1...2).contains(commits.count), let bump = commits.last else { return false }
         let message = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%B", String(bump)])
         guard message == base + "\n" + GitQueue.uploadMessage(build: build, archive: base, previousBase: "") else { return false }
-        let changed = try GitQueue.runGit(in: repo, ["diff", "--name-only", base, String(bump)])
+        let changed = try GitQueue.changedPaths(in: repo, from: base, to: String(bump))
         let buildFiles = Set([app.project + "/project.pbxproj", app.xcconfig, app.buildNumberFile ?? ""])
-        guard !changed.isEmpty, changed.split(separator: "\n").allSatisfy({ buildFiles.contains(String($0)) }) else { return false }
+        guard !changed.isEmpty, changed.allSatisfy(buildFiles.contains) else { return false }
         if commits.count == 2, let path = app.hooks?.latestJsonPath {
             let offer = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%s", tip])
-            let changed = try GitQueue.runGit(in: repo, ["diff", "--name-only", String(bump), tip])
-            return offer == "\(bump)\nOffer TestFlight build \(build)" && changed == path
+            let changed = try GitQueue.changedPaths(in: repo, from: String(bump), to: tip)
+            return offer == "\(bump)\nOffer TestFlight build \(build)" && changed == [path]
         }
         return commits.count == 1
     }

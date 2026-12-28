@@ -246,6 +246,40 @@ private struct ReleaseOrigin {
     try await lock.release()
 }
 
+@Test func publishedBuildBumpRecognizesUnicodePathsAndRejectsUnrelatedChanges() throws {
+    let repo = try TestRepo()
+    defer { repo.remove() }
+    try repo.git(["config", "--local", "core.quotePath", "true"])
+    var app = repo.entry
+    app.project = "apple/東京.xcodeproj"
+    let projectFile = app.project + "/project.pbxproj"
+    let latest = "公開/latest.json"
+    app.hooks = HooksConfig(latestJsonPath: latest)
+    try repo.write(projectFile, "CURRENT_PROJECT_VERSION = 4;")
+    let base = try repo.commit("Add sample app")
+
+    func isPublished() throws -> Bool {
+        let snapshot = QueueSnapshot(
+            lastBuild: 5, nextBuild: 6, version: "1.0", commit: try repo.git(["rev-parse", "HEAD"]),
+            changes: [], internalCommits: 0, suggestedTheme: "", queueBase: base
+        )
+        return try ReleaseEngine.hasPublishedBuildBump(for: app, snapshot: snapshot)
+    }
+
+    try repo.write(projectFile, "CURRENT_PROJECT_VERSION = 5;")
+    try repo.commit(GitQueue.uploadMessage(build: 5, archive: base, previousBase: ""))
+    #expect(try isPublished())
+
+    try repo.write(latest, #"{"build":5}"#)
+    try repo.commit("Offer TestFlight build 5")
+    #expect(try isPublished())
+
+    try repo.write("apple/App.swift", "let release = 6\n")
+    try repo.git(["add", "apple/App.swift"])
+    try repo.git(["commit", "-q", "--amend", "--no-edit"])
+    #expect(try !isPublished())
+}
+
 @Test func coordinatedReleaseCleansUpIfPushedSettingsChangeDuringAcquisition() async throws {
     let fixture = try ReleaseOrigin()
     defer { fixture.remove() }

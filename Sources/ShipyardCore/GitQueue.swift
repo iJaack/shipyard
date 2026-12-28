@@ -133,6 +133,16 @@ public enum GitError: LocalizedError, Sendable {
 public enum GitQueue {
     @discardableResult
     public static func runGit(in cwd: String, _ args: [String]) throws -> String {
+        try gitOutput(in: cwd, args).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func changedPaths(in repo: String, from base: String, to tip: String) throws -> [String] {
+        // Git quotes line-delimited paths, and even leading whitespace can be part of a filename.
+        let paths = try gitOutput(in: repo, ["diff", "--name-only", "-z", "--no-renames", base, tip, "--"])
+        return paths.split(separator: "\0").map(String.init)
+    }
+
+    private static func gitOutput(in cwd: String, _ args: [String]) throws -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         proc.arguments = ["-C", cwd] + args
@@ -144,10 +154,11 @@ public enum GitQueue {
         let outData = out.fileHandleForReading.readDataToEndOfFile()
         let errData = err.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        let stdout = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stdout = String(decoding: outData, as: UTF8.self)
         if proc.terminationStatus != 0 {
-            throw GitError.commandFailed(args.joined(separator: " "), stderr.isEmpty ? stdout : stderr)
+            let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = stderr.isEmpty ? stdout.trimmingCharacters(in: .whitespacesAndNewlines) : stderr
+            throw GitError.commandFailed(args.joined(separator: " "), detail)
         }
         return stdout
     }
