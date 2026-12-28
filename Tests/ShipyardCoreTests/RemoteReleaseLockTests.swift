@@ -276,7 +276,8 @@ func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCo
     try await lock.release()
 }
 
-@Test func publishedBuildBumpRecognizesUnicodePathsAndRejectsUnrelatedChanges() throws {
+@Test(arguments: [false, true])
+func publishedBuildBumpRecognizesUnicodePathsAndRejectsUnrelatedChanges(relativeDots: Bool) throws {
     let repo = try TestRepo()
     defer { repo.remove() }
     try repo.git(["config", "--local", "core.quotePath", "true"])
@@ -284,7 +285,12 @@ func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCo
     app.project = "apple/東京.xcodeproj"
     let projectFile = app.project + "/project.pbxproj"
     let latest = "公開/latest.json"
-    app.hooks = HooksConfig(latestJsonPath: latest)
+    let config = "apple/Build.xcconfig"
+    let spec = "apple/project.yml"
+    app.xcconfig = relativeDots ? "./" + config : config
+    app.buildNumberFile = relativeDots ? "apple/./project.yml" : spec
+    if relativeDots { app.project = "./apple//東京.xcodeproj" }
+    app.hooks = HooksConfig(latestJsonPath: relativeDots ? "./公開/./latest.json" : latest)
     try repo.write(projectFile, "CURRENT_PROJECT_VERSION = 4;")
     let base = try repo.commit("Add sample app")
 
@@ -297,6 +303,8 @@ func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCo
     }
 
     try repo.write(projectFile, "CURRENT_PROJECT_VERSION = 5;")
+    try repo.write(config, "CURRENT_PROJECT_VERSION = 5")
+    try repo.write(spec, "CURRENT_PROJECT_VERSION: 5")
     try repo.commit(GitQueue.uploadMessage(build: 5, archive: base, previousBase: ""))
     #expect(try isPublished())
 
