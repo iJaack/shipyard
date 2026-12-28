@@ -227,19 +227,46 @@ func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCo
 
     let lock = try await RemoteReleaseLock.acquire(for: entry)
     var snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
-    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == nil)
+    let fresh = ReleasePlan(buildNumber: 6, version: snap.version)
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: fresh) == nil)
 
     try repo.write("apple/Build.xcconfig", "CURRENT_PROJECT_VERSION = 5\nMARKETING_VERSION = 1.0\n")
     try repo.commit(GitQueue.uploadMessage(build: 5, archive: initial, previousBase: ""))
     try repo.git(["push", "-q", "origin", "main"])
     snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
-    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == 5)
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: fresh) == 5)
+
+    // A previous owner released the lock without publishing the upload we need to finish.
+    var previous = RunRecord(
+        id: "timeout", appName: entry.name, repoPath: entry.repoPath, mode: .ship, status: .failed,
+        source: "cli", buildNumber: 6, version: snap.version, commit: initial,
+        completedSteps: [.tests, .archive, .upload], failedStep: .distribute, logPath: ""
+    )
+    for explicitRetry in [true, false] {
+        // A normal ship also resumes an unfinished upload when the branch hasn't moved.
+        if !explicitRetry { previous.commit = snap.commit }
+        let plan = try ReleaseEngine.plan(
+            mode: .ship, options: ReleaseOptions(retryFailedRun: explicitRetry), snapshot: snap, ascLatest: 6,
+            isAscLatestRejected: false, previous: previous, archiveExists: false
+        )
+        #expect(plan.buildNumber == 6)
+        #expect(plan.firstPhase == .processing)
+        #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: plan) == nil)
+    }
+    for target in [5, 6] {
+        let resume = try ReleaseEngine.plan(
+            mode: .resume, options: ReleaseOptions(resumeBuildNumber: target), snapshot: snap, ascLatest: 6,
+            isAscLatestRejected: false, previous: previous, archiveExists: false
+        )
+        let candidate = try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: resume)
+        #expect(candidate == (target == 5 ? 5 : nil))
+    }
 
     try repo.write("apple/App.swift", "let release = 6\n")
     let newer = try repo.commit("New unshipped app code")
     try repo.git(["push", "-q", "origin", "main"])
     snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
-    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == nil)
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock, plan: fresh) == nil)
 
     try repo.git(["tag", "testflight/6", newer])
     #expect(try await lock.publishedTag(build: 6, at: newer) == false)

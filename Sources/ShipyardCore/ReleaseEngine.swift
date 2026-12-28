@@ -262,21 +262,6 @@ public enum ReleaseEngine {
                 ascLatest = (try? await asc.latestUploadedBuildNumber()) ?? 0
             }
 
-            if let remoteLock, remoteLock.waited,
-               let shipped = try await publishedBuild(for: releaseEntry, snapshot: snap, lock: remoteLock),
-               mode != .resume || options.resumeBuildNumber == shipped,
-               try await asc.isLive(buildNumber: shipped, version: options.versionOverride ?? snap.version, group: preflight) {
-                let version = options.versionOverride ?? snap.version
-                let message = "Build \(shipped) (\(version)) is already live in \(releaseEntry.asc.betaGroup)."
-                let plan = recordDuplicate(active, build: shipped, version: version, commit: snap.commit, message: message)
-                observer.onSnapshot(snap)
-                observer.onPlan(plan)
-                emit(message)
-                await releaseCoordination()
-                emitPhase(.live, message, 100, nil)
-                active.finish(status: .succeeded)
-                return active.record
-            }
             let plan = try Self.plan(
                 mode: mode,
                 options: options,
@@ -286,8 +271,21 @@ public enum ReleaseEngine {
                 previous: previous,
                 archiveExists: FileManager.default.fileExists(atPath: Self.archivePath(inRepo: entry.repoPath))
             )
-            let buildNumber = plan.buildNumber
             let version = plan.version
+            if let remoteLock, remoteLock.waited,
+               let shipped = try await publishedBuild(for: releaseEntry, snapshot: snap, lock: remoteLock, plan: plan),
+               try await asc.isLive(buildNumber: shipped, version: version, group: preflight) {
+                let message = "Build \(shipped) (\(version)) is already live in \(releaseEntry.asc.betaGroup)."
+                let duplicate = recordDuplicate(active, build: shipped, version: version, commit: snap.commit, message: message)
+                observer.onSnapshot(snap)
+                observer.onPlan(duplicate)
+                emit(message)
+                await releaseCoordination()
+                emitPhase(.live, message, 100, nil)
+                active.finish(status: .succeeded)
+                return active.record
+            }
+            let buildNumber = plan.buildNumber
             let alreadyCompleted = plan.skipped
             plan.notes.forEach(emit)
             active.notePlan(plan)
@@ -740,9 +738,11 @@ public enum ReleaseEngine {
     /// A tag must exist on origin and point to this exact source. A build bump
     /// must immediately follow the archived source, with at most Shipyard's
     /// optional metadata commit on top.
-    static func publishedBuild(for app: AppEntry, snapshot: QueueSnapshot, lock: RemoteReleaseLock) async throws -> Int? {
+    static func publishedBuild(for app: AppEntry, snapshot: QueueSnapshot, lock: RemoteReleaseLock, plan: ReleasePlan) async throws -> Int? {
         let build = snapshot.lastBuild
         guard build > 0 else { return nil }
+        // A run continuing an existing upload can only be satisfied by that exact build.
+        if plan.skipped.contains(.upload), plan.buildNumber != build { return nil }
         if snapshot.queueBase == snapshot.sourceCommit,
            try await lock.publishedTag(build: build, at: snapshot.sourceCommit) {
             return build
