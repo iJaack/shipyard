@@ -8,14 +8,14 @@ private struct ReleaseOrigin {
     let bare: TestRepo
     let entry: AppEntry
 
-    init() throws {
+    init(mode: ReleaseCoordination = .branch) throws {
         source = try TestRepo()
         checkout = try TestRepo()
         bare = try TestRepo()
         try bare.git(["init", "-q", "--bare", "origin.git"])
         let remote = bare.path + "/origin.git"
         var config = source.entry
-        config.coordinateReleases = true
+        config.coordinateReleases = mode
         config.repoPath = "."
         let manifest = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
         try source.write("release.json", manifest)
@@ -56,11 +56,14 @@ private struct ReleaseOrigin {
     }
 }
 
-@Test func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs() async throws {
-    let fixture = try ReleaseOrigin()
+@Test(arguments: [ReleaseCoordination.branch, .tag])
+func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs(mode: ReleaseCoordination) async throws {
+    let fixture = try ReleaseOrigin(mode: mode)
     defer { fixture.remove() }
 
     let owner = try await RemoteReleaseLock.acquire(for: fixture.entry)
+    let namespace = mode == .tag ? "tags" : "heads"
+    #expect(owner.ref == "refs/\(namespace)/shipyard/release-lock/1")
     #expect(try fixture.remoteRef(owner.ref) == "\(owner.tip)\t\(owner.ref)")
     #expect(try fixture.source.git(["ls-tree", owner.tip]).isEmpty)
     #expect(try fixture.source.git(["rev-list", "--count", owner.tip]) == "1")
@@ -286,7 +289,7 @@ private struct ReleaseOrigin {
     let repo = fixture.source
     var stale = fixture.entry
     stale.repoPath = "."
-    stale.coordinateReleases = false
+    stale.coordinateReleases = .disabled
     try repo.write("release.json", String(decoding: try JSONEncoder().encode(stale), as: UTF8.self))
     let changed = try repo.commit("Disable coordination while the contender is acquiring")
     try repo.git(["push", "-q", "origin", "HEAD:refs/heads/changed-config"])
@@ -317,4 +320,23 @@ private struct ReleaseOrigin {
     let run = try #require(RunStore.loadLatest(appName: fixture.entry.name, base: base))
     #expect(run.failedStep == .preflight)
     #expect(run.error?.contains("Local and pushed release coordination settings differ") == true)
+}
+
+@Test func tagModeRequiresMatchingManifestAndRejectsLegacyReaders() throws {
+    let fixture = try ReleaseOrigin(mode: .tag)
+    defer { fixture.remove() }
+    let entry = fixture.entry
+    #expect(try ReleaseEngine.coordinatedEntry(local: entry, at: "HEAD")?.coordinateReleases == .tag)
+    var stale = entry
+    stale.coordinateReleases = .branch
+    #expect(throws: RemoteReleaseLock.Failure.self) { try ReleaseEngine.coordinatedEntry(local: stale, at: "HEAD") }
+    struct Legacy: Decodable { let coordinateReleases: Bool? }
+    let manifest = try JSONEncoder().encode(entry)
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(Legacy.self, from: manifest) }
+    for value in ["true", "false", "\"tag\""] {
+        let data = Data(value.utf8)
+        let mode = try JSONDecoder().decode(ReleaseCoordination.self, from: data)
+        #expect(try JSONEncoder().encode(mode) == data)
+    }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(ReleaseCoordination.self, from: Data("\"typo\"".utf8)) }
 }

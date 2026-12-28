@@ -77,11 +77,15 @@ Run `shipyard config set . coordinateReleases true`, commit and push `release.js
 
 Ship, retry and resume reserve a temporary branch named `shipyard/release-lock/<app-id>`. This requires permission to create and delete that branch even if you skip the build-number push. Exclude these branches from push-triggered CI. Dry runs don't reserve a branch. Different apps can ship in parallel.
 
+For repositories where branch pushes trigger previews, use `shipyard config set . coordinateReleases tag`. This reserves a temporary lightweight tag under `refs/tags/shipyard/release-lock/<app-id>`. Keep this namespace out of tag-triggered CI and separate from published `testflight/*` tags. Check tag creation and deletion permissions first.
+
+Change modes only with all releases idle and both lock namespaces clear. Upgrade every Mac before pushing the manifest, then pull it everywhere. The branch-only coordination client rejects the string `"tag"`. This version also refuses mismatched local and pushed modes. To roll back, follow the same idle checks, restore `true` everywhere, then downgrade.
+
 If another Mac is shipping, Shipyard checks every five seconds for up to 30 minutes. You can cancel while waiting. Once it gets the lock, Shipyard refreshes the release branch and checks Apple again. It retries the reservation only, never an upload.
 
 After waiting, Shipyard skips a duplicate when a published TestFlight tag or build-number commit identifies the same source and Apple confirms that build is live for the selected group. New changes can still ship. With `afterShip: nothing` or `--no-push`, there may be no shared record to prove what shipped, so another build can follow.
 
-**After a crash or failed cleanup**, first confirm the other run has stopped and check App Store Connect for an upload. A timeout never breaks the lock. To remove a stale reservation, replace `123456789` with the app ID and inspect the first command's output. Replace `OBSERVED_SHA` with that exact hash in the second command. If the branch changed, stop and check again.
+**After a crash or failed cleanup**, first confirm the other run has stopped and check App Store Connect for an upload. A timeout never breaks the lock. To remove a stale reservation, replace `123456789` with the app ID and inspect the first command's output. Replace `OBSERVED_SHA` with that exact hash in the second command. For tag mode, replace every `refs/heads/` below with `refs/tags/`. If the ref changed, stop and check again.
 
 ```sh
 git ls-remote origin refs/heads/shipyard/release-lock/123456789

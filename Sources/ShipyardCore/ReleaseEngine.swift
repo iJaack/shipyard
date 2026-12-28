@@ -217,7 +217,7 @@ public enum ReleaseEngine {
             currentStep = .preflight
             active.beginStep(.preflight, detail: "Refreshing git and checking App Store Connect")
             emitPhase(.testing, "Preflight: checking git and App Store Connect…", 2, 0)
-            if entry.coordinateReleases != true || mode == .dryRun { try verifyConfigPaths(entry: entry) }
+            if entry.coordinateReleases?.enabled != true || mode == .dryRun { try verifyConfigPaths(entry: entry) }
             var uploadKey = try UploadKey.find(issuerId: entry.asc.issuerId)
             emit(UploadKey.summary(uploadKey))
             var releaseEntry = entry
@@ -713,14 +713,14 @@ public enum ReleaseEngine {
         if !files.isEmpty {
             let manifest = try GitQueue.runGit(in: local.repoPath, ["show", "\(revision):release.json"])
             let data = Data(manifest.utf8)
-            struct Settings: Decodable { let coordinateReleases: Bool? }
+            struct Settings: Decodable { let coordinateReleases: ReleaseCoordination? }
             let settings: Settings
             do {
                 settings = try JSONDecoder().decode(Settings.self, from: data)
             } catch {
                 throw RemoteReleaseLock.Failure("Cannot check release coordination in origin/\(local.branch)/release.json. Fix the manifest before shipping.")
             }
-            if settings.coordinateReleases == true {
+            if settings.coordinateReleases?.enabled == true {
                 do {
                     pushed = try JSONDecoder().decode(AppEntry.self, from: data)
                 } catch {
@@ -728,8 +728,9 @@ public enum ReleaseEngine {
                 }
             }
         }
-        if local.coordinateReleases != true, pushed == nil { return nil }
-        guard local.coordinateReleases == true, var pushed, pushed.asc.appId == local.asc.appId, pushed.branch == local.branch else {
+        if local.coordinateReleases?.enabled != true, pushed == nil { return nil }
+        guard var pushed, local.coordinateReleases == pushed.coordinateReleases,
+              pushed.asc.appId == local.asc.appId, pushed.branch == local.branch else {
             throw RemoteReleaseLock.Failure("Local and pushed release coordination settings differ. Sync release.json before shipping.")
         }
         pushed.repoPath = local.repoPath

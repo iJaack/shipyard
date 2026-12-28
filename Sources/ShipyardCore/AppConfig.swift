@@ -48,6 +48,32 @@ public enum AfterShip: String, Codable, Sendable, CaseIterable {
     public var commits: Bool { self == .push || self == .pullRequest }
 }
 
+/// Keep the original JSON booleans. A string makes branch-only clients reject tag mode.
+public enum ReleaseCoordination: String, Codable, Sendable {
+    case disabled = "false"
+    case branch = "true"
+    case tag
+
+    public var enabled: Bool { self != .disabled }
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if let flag = try? value.decode(Bool.self) {
+            self = flag ? .branch : .disabled
+        } else if try value.decode(String.self) == "tag" {
+            self = .tag
+        } else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Expected true, false or tag.")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        if self == .tag { try value.encode(rawValue) }
+        else { try value.encode(enabled) }
+    }
+}
+
 public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     public var id: String { repoPath }
     public var name: String
@@ -71,8 +97,8 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     /// False skips the Tests step on every run.
     public var runTests: Bool?
     public var afterShip: AfterShip?
-    /// True coordinates upload-capable runs through the app repository's origin.
-    public var coordinateReleases: Bool?
+    /// Remote lock mode for upload-capable runs.
+    public var coordinateReleases: ReleaseCoordination?
 
     public init(
         name: String,
@@ -93,7 +119,7 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
         buildNumberFile: String? = nil,
         runTests: Bool? = nil,
         afterShip: AfterShip? = nil,
-        coordinateReleases: Bool? = nil
+        coordinateReleases: ReleaseCoordination? = nil
     ) {
         self.name = name
         self.repoPath = repoPath
@@ -393,7 +419,7 @@ public enum AppConfigEditor {
         case "buildNumberFile": return .optionalString(entry.buildNumberFile)
         case "runTests": return .optionalString(entry.runTests.map { $0 ? "true" : "false" })
         case "afterShip": return .optionalString(entry.afterShip?.rawValue)
-        case "coordinateReleases": return .optionalString(entry.coordinateReleases.map { $0 ? "true" : "false" })
+        case "coordinateReleases": return .optionalString(entry.coordinateReleases?.rawValue)
         default:
             throw NSError(domain: "ShipyardCore", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: "Unknown config key '\(key)'. Valid keys: \(validKeys.joined(separator: ", "))"
@@ -462,10 +488,11 @@ public enum AppConfigEditor {
             }
             entry.runTests = isUnset ? nil : value == "true"
         case "coordinateReleases":
-            guard isUnset || value == "true" || value == "false" else {
-                throw NSError(domain: "ShipyardCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "'coordinateReleases' is true or false."])
+            if isUnset { entry.coordinateReleases = nil }
+            else if let value, let mode = ReleaseCoordination(rawValue: value) { entry.coordinateReleases = mode }
+            else {
+                throw NSError(domain: "ShipyardCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "'coordinateReleases' is true, false or tag."])
             }
-            entry.coordinateReleases = isUnset ? nil : value == "true"
         case "afterShip":
             guard !isUnset else { entry.afterShip = nil; break }
             guard let choice = AfterShip(rawValue: value ?? "") else {

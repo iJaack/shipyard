@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// A temporary branch on the app's origin. The owner commit is unique to this
-/// acquisition, so a delayed cleanup cannot delete a later owner's branch.
+/// A temporary ref on the app's origin. The owner commit is unique to this
+/// acquisition, so a delayed cleanup cannot delete a later owner's ref.
 struct RemoteReleaseLock: Sendable {
     struct Failure: LocalizedError, Sendable {
         let message: String
@@ -28,7 +28,8 @@ struct RemoteReleaseLock: Sendable {
             throw Failure("Release coordination requires a numeric App Store Connect app ID.")
         }
         let repo = entry.repoPath
-        let ref = "refs/heads/shipyard/release-lock/\(appId)"
+        let namespace = entry.coordinateReleases == .tag ? "tags" : "heads"
+        let ref = "refs/\(namespace)/shipyard/release-lock/\(appId)"
         let clock = ContinuousClock()
         let deadline = clock.now + wait
         let origin = try await singleOrigin(in: repo, until: deadline)
