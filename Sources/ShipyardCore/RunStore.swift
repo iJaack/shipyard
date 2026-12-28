@@ -381,6 +381,8 @@ public enum RunStore {
         base: URL = defaultBaseDirectory
     ) throws -> ActiveRun {
         let df = DateFormatter()
+        // Lock metadata is whitespace-delimited. A localized AM/PM suffix truncates runId.
+        df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = df.string(from: Date())
         let slug = appName.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
