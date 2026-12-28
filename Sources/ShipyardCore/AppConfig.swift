@@ -71,6 +71,8 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
     /// False skips the Tests step on every run.
     public var runTests: Bool?
     public var afterShip: AfterShip?
+    /// True coordinates upload-capable runs through the app repository's origin.
+    public var coordinateReleases: Bool?
 
     public init(
         name: String,
@@ -90,7 +92,8 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
         workspace: String? = nil,
         buildNumberFile: String? = nil,
         runTests: Bool? = nil,
-        afterShip: AfterShip? = nil
+        afterShip: AfterShip? = nil,
+        coordinateReleases: Bool? = nil
     ) {
         self.name = name
         self.repoPath = repoPath
@@ -110,6 +113,7 @@ public struct AppEntry: Codable, Identifiable, Equatable, Sendable {
         self.buildNumberFile = buildNumberFile
         self.runTests = runTests
         self.afterShip = afterShip
+        self.coordinateReleases = coordinateReleases
     }
 
     public var skipsTests: Bool { runTests == false }
@@ -359,6 +363,7 @@ public enum AppConfigEditor {
         "buildNumberFile",
         "runTests",
         "afterShip",
+        "coordinateReleases",
     ]
 
     public static func get(_ entry: AppEntry, key: String) throws -> ConfigValue {
@@ -388,6 +393,7 @@ public enum AppConfigEditor {
         case "buildNumberFile": return .optionalString(entry.buildNumberFile)
         case "runTests": return .optionalString(entry.runTests.map { $0 ? "true" : "false" })
         case "afterShip": return .optionalString(entry.afterShip?.rawValue)
+        case "coordinateReleases": return .optionalString(entry.coordinateReleases.map { $0 ? "true" : "false" })
         default:
             throw NSError(domain: "ShipyardCore", code: 4, userInfo: [
                 NSLocalizedDescriptionKey: "Unknown config key '\(key)'. Valid keys: \(validKeys.joined(separator: ", "))"
@@ -455,6 +461,11 @@ public enum AppConfigEditor {
                 throw NSError(domain: "ShipyardCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "'runTests' is true or false."])
             }
             entry.runTests = isUnset ? nil : value == "true"
+        case "coordinateReleases":
+            guard isUnset || value == "true" || value == "false" else {
+                throw NSError(domain: "ShipyardCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "'coordinateReleases' is true or false."])
+            }
+            entry.coordinateReleases = isUnset ? nil : value == "true"
         case "afterShip":
             guard !isUnset else { entry.afterShip = nil; break }
             guard let choice = AfterShip(rawValue: value ?? "") else {

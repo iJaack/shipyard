@@ -192,6 +192,17 @@ public enum ReleaseEngine {
         }
         var currentStep: RunStep = .preflight
         var archiveSettings: (project: String, config: String?)?
+        var remoteLock: RemoteReleaseLock?
+        func releaseCoordination() async {
+            guard let remoteLock else { return }
+            do {
+                // Cleanup must run even when the caller cancelled while waiting on Xcode or Apple.
+                try await Task.detached { try await remoteLock.release() }.value
+                emit("Released \(remoteLock.ref).")
+            } catch {
+                emit("Release lock cleanup warning: check \(remoteLock.ref) at \(remoteLock.tip) on origin. \(error.localizedDescription)")
+            }
+        }
 
         // What an earlier unfinished run proved stays true for this one, even if this one stops before its own tests:
         // which commit passed the tests, and which commit and build the archive on disk holds.
@@ -207,16 +218,71 @@ public enum ReleaseEngine {
             active.beginStep(.preflight, detail: "Refreshing git and checking App Store Connect")
             emitPhase(.testing, "Preflight: checking git and App Store Connect…", 2, 0)
             try verifyConfigPaths(entry: entry)
-            let uploadKey = try UploadKey.find(issuerId: entry.asc.issuerId)
-            let signIn = uploadKey?.xcodebuildArguments ?? []
+            var uploadKey = try UploadKey.find(issuerId: entry.asc.issuerId)
             emit(UploadKey.summary(uploadKey))
+            var releaseEntry = entry
+            let revision: String
+            if mode == .ship || mode == .resume {
+                let initial = try GitQueue.releaseRevision(for: entry)
+                if try coordinatedEntry(local: entry, at: initial) != nil {
+                    let ownership = try await RemoteReleaseLock.acquire(for: entry) { message in
+                        emit(message)
+                        emitPhase(.testing, message, 2, nil)
+                    }
+                    remoteLock = ownership
+                    emit("Acquired \(ownership.ref) at \(ownership.tip).")
+                    try Task.checkCancellation()
+                    try await ownership.verifyOwnership()
+                    revision = try GitQueue.releaseRevision(for: entry)
+                    guard let pushed = try coordinatedEntry(local: entry, at: revision) else {
+                        throw RemoteReleaseLock.Failure("Release coordination changed while waiting. Refresh the app's config before shipping.")
+                    }
+                    releaseEntry = pushed
+                    options.skipTests = requested.skipTests || pushed.skipsTests
+                    if pushed != entry { try verifyConfigPaths(entry: pushed) }
+                    if pushed.asc.issuerId != entry.asc.issuerId {
+                        uploadKey = try UploadKey.find(issuerId: pushed.asc.issuerId)
+                        emit(UploadKey.summary(uploadKey))
+                    }
+                } else {
+                    revision = initial
+                }
+            } else {
+                revision = try GitQueue.releaseRevision(for: entry)
+            }
+            let signIn = uploadKey?.xcodebuildArguments ?? []
 
-            let snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: options.runStoreBase)
+            let snap = try GitQueue.snapshot(for: releaseEntry, at: revision, runStoreBase: options.runStoreBase)
 
-            let asc = try AppStoreConnectClient(config: entry.asc, onLog: { active.log($0) })
-            let preflight = try await asc.preflight(groupName: entry.asc.betaGroup)
-            let ascLatest = (try? await asc.latestUploadedBuildNumber()) ?? 0
+            let asc = try AppStoreConnectClient(config: releaseEntry.asc, onLog: { active.log($0) })
+            let preflight = try await asc.preflight(groupName: releaseEntry.asc.betaGroup)
+            let ascLatest: Int
+            if remoteLock != nil {
+                ascLatest = try await asc.latestUploadedBuildNumber() ?? 0
+            } else {
+                ascLatest = (try? await asc.latestUploadedBuildNumber()) ?? 0
+            }
 
+            if let remoteLock, remoteLock.waited,
+               let shipped = try await publishedBuild(for: releaseEntry, snapshot: snap, lock: remoteLock),
+               mode != .resume || options.resumeBuildNumber == shipped,
+               try await asc.isLive(buildNumber: shipped, version: options.versionOverride ?? snap.version, group: preflight) {
+                let version = options.versionOverride ?? snap.version
+                let message = "Build \(shipped) (\(version)) is already live in \(releaseEntry.asc.betaGroup)."
+                let skipped = Set(RunStep.allCases.filter { $0 != .preflight })
+                let plan = ReleasePlan(buildNumber: shipped, version: version, skipped: skipped, notes: [message])
+                active.notePlan(plan)
+                active.updateBuildInfo(buildNumber: shipped, version: version, commit: snap.commit)
+                active.completeStep(.preflight, detail: message)
+                for step in RunStep.allCases where skipped.contains(step) { active.skipStep(step, detail: message) }
+                observer.onSnapshot(snap)
+                observer.onPlan(plan)
+                emit(message)
+                await releaseCoordination()
+                emitPhase(.live, message, 100, nil)
+                active.finish(status: .succeeded)
+                return active.record
+            }
             let plan = try Self.plan(
                 mode: mode,
                 options: options,
@@ -238,7 +304,7 @@ public enum ReleaseEngine {
             let archiveSource: String?
             if alreadyCompleted.contains(.upload) {
                 archiveSource = GitQueue.uploadedSource(
-                    for: entry, build: buildNumber, at: snap.sourceCommit, runStoreBase: options.runStoreBase
+                    for: releaseEntry, build: buildNumber, at: snap.sourceCommit, runStoreBase: options.runStoreBase
                 )
                 active.noteArchived(commit: archiveSource, build: archiveSource == nil ? nil : buildNumber)
                 if archiveSource == nil {
@@ -248,7 +314,7 @@ public enum ReleaseEngine {
                 archiveSource = snap.sourceCommit
             }
             let built = try archiveSource.map { source in
-                source == snap.sourceCommit ? snap : try GitQueue.snapshot(for: entry, at: source, runStoreBase: options.runStoreBase)
+                source == snap.sourceCommit ? snap : try GitQueue.snapshot(for: releaseEntry, at: source, runStoreBase: options.runStoreBase)
             }
             if let built { observer.onSnapshot(built) }
             active.updateBuildInfo(buildNumber: buildNumber, version: version, commit: built?.commit ?? "")
@@ -259,7 +325,7 @@ public enum ReleaseEngine {
             currentStep = .worktree
             active.beginStep(.worktree, detail: "origin/\(entry.branch)")
             let worktree = try GitQueue.prepareWorktree(for: entry, at: snap.sourceCommit)
-            let activeEntry = AppConfigLoader.loadEntry(inDirectory: worktree, fallback: entry)
+            let activeEntry = remoteLock == nil ? AppConfigLoader.loadEntry(inDirectory: worktree, fallback: entry) : releaseEntry
             if mode != .dryRun, !options.noPush { try checkAfterShip(local: entry, pushed: activeEntry) }
             var copiedLocalConfigs = Self.copyLocalXCConfigs(fromRepo: entry.repoPath, toWorktree: worktree, xcconfigRel: activeEntry.xcconfig)
             if activeEntry.xcconfig.isEmpty {
@@ -471,6 +537,8 @@ public enum ReleaseEngine {
             }
 
             let uploadMessage = GitQueue.uploadMessage(build: buildNumber, archive: archiveSource, previousBase: snap.queueBase)
+            try Task.checkCancellation()
+            try await remoteLock?.verifyOwnership()
             if alreadyCompleted.contains(.upload) {
                 active.skipStep(.upload, detail: "Build \(buildNumber) already uploaded")
                 if afterShip.commits { try commitIfChanged(in: worktree, paths: bumpedPaths, message: uploadMessage, log: emit) }
@@ -621,13 +689,16 @@ public enum ReleaseEngine {
                 active.completeStep(.push, detail: "Pushed to origin/\(activeEntry.branch)")
             }
 
+            await releaseCoordination()
             emitPhase(.live, "Build \(buildNumber) (\(version)) is live in TestFlight", 100, nil)
             active.finish(status: .succeeded)
             return active.record
         } catch is CancellationError {
+            await releaseCoordination()
             active.finish(status: .cancelled, error: "Cancelled by user")
             throw CancellationError()
         } catch {
+            await releaseCoordination()
             let message = error.localizedDescription
             let missingGroups = currentStep == .archive ? archiveSettings.flatMap {
                 AppGroupCheck.missing(in: message, project: $0.project, config: $0.config)
@@ -635,6 +706,71 @@ public enum ReleaseEngine {
             active.failStep(currentStep, error: message, missingAppGroups: missingGroups)
             throw error
         }
+    }
+
+    /// Validate the local app identity against the manifest from the exact revision
+    /// being shipped. Missing manifests still work for uncoordinated inline apps.
+    static func coordinatedEntry(local: AppEntry, at revision: String) throws -> AppEntry? {
+        let files = try GitQueue.runGit(in: local.repoPath, ["ls-tree", "--name-only", revision, "--", "release.json"])
+        var pushed: AppEntry?
+        if !files.isEmpty {
+            let manifest = try GitQueue.runGit(in: local.repoPath, ["show", "\(revision):release.json"])
+            let data = Data(manifest.utf8)
+            struct Settings: Decodable { let coordinateReleases: Bool? }
+            let settings: Settings
+            do {
+                settings = try JSONDecoder().decode(Settings.self, from: data)
+            } catch {
+                throw RemoteReleaseLock.Failure("Cannot check release coordination in origin/\(local.branch)/release.json. Fix the manifest before shipping.")
+            }
+            if settings.coordinateReleases == true {
+                do {
+                    pushed = try JSONDecoder().decode(AppEntry.self, from: data)
+                } catch {
+                    throw RemoteReleaseLock.Failure("Cannot read coordinated app settings in origin/\(local.branch)/release.json.")
+                }
+            }
+        }
+        if local.coordinateReleases != true, pushed == nil { return nil }
+        guard local.coordinateReleases == true, var pushed, pushed.asc.appId == local.asc.appId, pushed.branch == local.branch else {
+            throw RemoteReleaseLock.Failure("Local and pushed release coordination settings differ. Sync release.json before shipping.")
+        }
+        pushed.repoPath = local.repoPath
+        return pushed
+    }
+
+    /// A tag must exist on origin and point to this exact source. A build bump
+    /// must immediately follow the archived source, with at most Shipyard's
+    /// optional metadata commit on top.
+    static func publishedBuild(for app: AppEntry, snapshot: QueueSnapshot, lock: RemoteReleaseLock) async throws -> Int? {
+        let build = snapshot.lastBuild
+        guard build > 0 else { return nil }
+        if snapshot.queueBase == snapshot.sourceCommit,
+           try await lock.publishedTag(build: build, at: snapshot.sourceCommit) {
+            return build
+        }
+        return try hasPublishedBuildBump(for: app, snapshot: snapshot) ? build : nil
+    }
+
+    static func hasPublishedBuildBump(for app: AppEntry, snapshot: QueueSnapshot) throws -> Bool {
+        let build = snapshot.lastBuild
+        let repo = app.repoPath
+        let tip = snapshot.sourceCommit
+        let base = snapshot.queueBase
+        guard !base.isEmpty, base != tip else { return false }
+        let commits = try GitQueue.runGit(in: repo, ["rev-list", "--max-count=3", "\(base)..\(tip)"]).split(separator: "\n")
+        guard (1...2).contains(commits.count), let bump = commits.last else { return false }
+        let message = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%B", String(bump)])
+        guard message == base + "\n" + GitQueue.uploadMessage(build: build, archive: base, previousBase: "") else { return false }
+        let changed = try GitQueue.runGit(in: repo, ["diff", "--name-only", base, String(bump)])
+        let buildFiles = Set([app.project + "/project.pbxproj", app.xcconfig, app.buildNumberFile ?? ""])
+        guard !changed.isEmpty, changed.split(separator: "\n").allSatisfy({ buildFiles.contains(String($0)) }) else { return false }
+        if commits.count == 2, let path = app.hooks?.latestJsonPath {
+            let offer = try GitQueue.runGit(in: repo, ["show", "-s", "--format=%P%n%s", tip])
+            let changed = try GitQueue.runGit(in: repo, ["diff", "--name-only", String(bump), tip])
+            return offer == "\(bump)\nOffer TestFlight build \(build)" && changed == path
+        }
+        return commits.count == 1
     }
 
     /// Runs the repo's `hooks.archiveCheckCommand` in the worktree, with the archive's path and build number in
@@ -1135,6 +1271,7 @@ public enum ReleaseEngine {
         proc.standardOutput = pipe
         proc.standardError = pipe
         observer.onProcess(proc)
+        defer { observer.onProcess(nil) }
 
         // Set before the process starts. `waitUntilExit` needs its thread's run loop to hear of the exit, and after an
         // `await` this may be another thread, where it once waited forever for a command that had ended.
@@ -1142,31 +1279,32 @@ public enum ReleaseEngine {
         proc.terminationHandler = { _ in exited.finish() }
 
         activeRun.log("$ \((exe as NSString).lastPathComponent) \(args.joined(separator: " "))")
+        try Task.checkCancellation()
         try proc.run()
 
         var diagnostics = BuildDiagnostics()
-        try await withTaskCancellationHandler {
-            for try await line in pipe.fileHandleForReading.bytes.lines {
-                if Task.isCancelled {
-                    proc.terminate()
-                    observer.onProcess(nil)
-                    throw CancellationError()
+        do {
+            try await withTaskCancellationHandler {
+                for try await line in pipe.fileHandleForReading.bytes.lines {
+                    try Task.checkCancellation()
+                    activeRun.log(line)
+                    diagnostics.read(line)
+                    onLine(line)
                 }
-                activeRun.log(line)
-                diagnostics.read(line)
-                onLine(line)
+            } onCancel: {
+                if proc.isRunning {
+                    proc.terminate()
+                }
             }
-        } onCancel: {
-            if proc.isRunning {
-                proc.terminate()
-            }
+        } catch {
+            if proc.isRunning { proc.terminate() }
+            // A cancellation from the async pipe must also wait for Xcode to exit.
+            await Task.detached { for await _ in exit {} }.value
+            throw error
         }
         // In a task of its own, so a cancelled run still waits for the command to stop.
-        await Task { for await _ in exit {} }.value
-        observer.onProcess(nil)
-        if Task.isCancelled {
-            throw CancellationError()
-        }
+        await Task.detached { for await _ in exit {} }.value
+        try Task.checkCancellation()
 
         if proc.terminationStatus != 0 {
             throw ProcessError.exited(

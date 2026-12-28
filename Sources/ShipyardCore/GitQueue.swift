@@ -175,8 +175,12 @@ public enum GitQueue {
 
     /// A release must never silently substitute the local checkout for the configured branch.
     static func releaseSnapshot(for app: AppEntry, runStoreBase: URL) throws -> QueueSnapshot {
+        try snapshot(for: app, at: releaseRevision(for: app), runStoreBase: runStoreBase)
+    }
+
+    static func releaseRevision(for app: AppEntry) throws -> String {
         try runGit(in: app.repoPath, fetchArguments(for: app))
-        return try snapshot(for: app, at: "origin/\(app.branch)", runStoreBase: runStoreBase)
+        return try runGit(in: app.repoPath, ["rev-parse", "--verify", "refs/remotes/origin/\(app.branch)^{commit}"])
     }
 
     static func fetchArguments(for app: AppEntry) -> [String] {

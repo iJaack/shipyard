@@ -31,6 +31,7 @@ public struct ASCPreflightReport: Sendable {
     public let primaryLocale: String
     public let betaGroupName: String
     public let betaGroupId: String
+    let isInternalGroup: Bool
     public let latestBuildVersion: String?
     public let latestBuildProcessingState: String?
     public let latestBuildExternalState: String?
@@ -171,6 +172,22 @@ public final class AppStoreConnectClient: @unchecked Sendable {
             return state
         }
         return (first["attributes"] as? [String: Any])?["processingState"] as? String
+    }
+
+    /// Confirms a specific build is processed, unexpired, and assigned to the requested group.
+    func isLive(buildNumber: Int, version: String, group: ASCPreflightReport) async throws -> Bool {
+        let path = "builds?filter[app]=\(appId)&filter[version]=\(buildNumber)&filter[preReleaseVersion.version]=\(version)&filter[preReleaseVersion.platform]=IOS&filter[betaGroups]=\(group.betaGroupId)&include=buildBetaDetail&limit=1"
+        let json = try await request("GET", path: path)
+        guard let builds = json["data"] as? [[String: Any]], let build = builds.first,
+              let attrs = build["attributes"] as? [String: Any],
+              attrs["version"] as? String == String(buildNumber),
+              attrs["processingState"] as? String == "VALID", attrs["expired"] as? Bool == false else { return false }
+        if !group.isInternalGroup {
+            let detail = (json["included"] as? [[String: Any]])?.first { $0["type"] as? String == "buildBetaDetails" }
+            let state = (detail?["attributes"] as? [String: Any])?["externalBuildState"] as? String
+            guard let state, Self.liveStates.contains(state) else { return false }
+        }
+        return true
     }
 
     public func distributeAndWaitForApproval(
@@ -417,6 +434,7 @@ public final class AppStoreConnectClient: @unchecked Sendable {
             primaryLocale: primaryLocale,
             betaGroupName: groupName,
             betaGroupId: groupId,
+            isInternalGroup: group.isInternal,
             latestBuildVersion: latestAttrs?["version"] as? String,
             latestBuildProcessingState: latestAttrs?["processingState"] as? String,
             latestBuildExternalState: latestDetailAttrs?["externalBuildState"] as? String,

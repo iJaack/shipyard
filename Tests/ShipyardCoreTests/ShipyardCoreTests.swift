@@ -343,6 +343,42 @@ struct StubbedASCClientTests {
     #expect(latest == 56)
     #expect(attempts.value == 3)
 }
+
+@Test func coordinatedReleaseRequiresFreshMatchingLiveBuildInTheRequestedGroup() async throws {
+    let responses = Box([
+        #"{"data":[]}"#,
+        #"{"data":[{"attributes":{"version":"7","processingState":"VALID","expired":false}}]}"#,
+        #"{"data":[{"attributes":{"version":"8","processingState":"VALID","expired":true}}]}"#,
+        #"{"data":[{"attributes":{"version":"8","processingState":"VALID","expired":false}}],"included":[{"type":"buildBetaDetails","attributes":{"externalBuildState":"PROCESSING"}}]}"#,
+        #"{"data":[{"attributes":{"version":"8","processingState":"VALID","expired":false}}],"included":[{"type":"buildBetaDetails","attributes":{"externalBuildState":"IN_BETA_TESTING"}}]}"#,
+    ])
+    StubURLProtocol.handler = { request in
+        let url = try #require(request.url)
+        #expect(request.httpMethod == "GET")
+        #expect(url.path == "/v1/builds")
+        let filters = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(filters.contains(URLQueryItem(name: "filter[app]", value: "123")))
+        #expect(filters.contains(URLQueryItem(name: "filter[version]", value: "8")))
+        #expect(filters.contains(URLQueryItem(name: "filter[preReleaseVersion.version]", value: "1.2")))
+        #expect(filters.contains(URLQueryItem(name: "filter[preReleaseVersion.platform]", value: "IOS")))
+        #expect(filters.contains(URLQueryItem(name: "filter[betaGroups]", value: "friends-id")))
+        let body = responses.withValue { $0.removeFirst() }
+        return (200, Data(body.utf8))
+    }
+
+    let client = try AppStoreConnectClient(
+        appId: "123", issuerId: "issuer-1", keyId: "KEY123",
+        pemKey: P256.Signing.PrivateKey().pemRepresentation, session: makeStubSession()
+    )
+    let group = ASCPreflightReport(
+        appName: "Sample", bundleId: "com.example.sample", primaryLocale: "en-US",
+        betaGroupName: "Friends", betaGroupId: "friends-id", isInternalGroup: false,
+        latestBuildVersion: nil, latestBuildProcessingState: nil, latestBuildExternalState: nil, checkedEndpoints: []
+    )
+    for expected in [false, false, false, false, true] {
+        #expect(try await client.isLive(buildNumber: 8, version: "1.2", group: group) == expected)
+    }
+}
 }
 
 @Test func repoLockPreventsConcurrentRunsAndReleasesCleanly() throws {

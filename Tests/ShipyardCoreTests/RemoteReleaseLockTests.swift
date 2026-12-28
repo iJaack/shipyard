@@ -1,0 +1,258 @@
+import Foundation
+import Testing
+@testable import ShipyardCore
+
+private struct ReleaseOrigin {
+    let source: TestRepo
+    let checkout: TestRepo
+    let bare: TestRepo
+    let entry: AppEntry
+
+    init() throws {
+        source = try TestRepo()
+        checkout = try TestRepo()
+        bare = try TestRepo()
+        try bare.git(["init", "-q", "--bare", "origin.git"])
+        let remote = bare.path + "/origin.git"
+        var config = source.entry
+        config.coordinateReleases = true
+        config.repoPath = "."
+        let manifest = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
+        try source.write("release.json", manifest)
+        try source.write("apple/Sample.xcodeproj/project.pbxproj", "CURRENT_PROJECT_VERSION = 4;")
+        try source.write("apple/Build.xcconfig", "CURRENT_PROJECT_VERSION = 4\nMARKETING_VERSION = 1.0\n")
+        try source.write("e.plist", "")
+        try source.commit("Add sample app")
+        for repo in [source, checkout] {
+            try repo.git(["remote", "add", "origin", remote])
+        }
+        try source.git(["push", "-q", "origin", "main"])
+        try checkout.git(["fetch", "-q", "origin", "main"])
+        try checkout.git(["reset", "-q", "--hard", "origin/main"])
+        config.repoPath = source.path
+        entry = config
+    }
+
+    var peer: AppEntry {
+        var peer = entry
+        peer.repoPath = checkout.path
+        return peer
+    }
+
+    func remove() {
+        source.remove()
+        checkout.remove()
+        bare.remove()
+    }
+
+    func hook(_ script: String) throws {
+        let path = "origin.git/hooks/pre-receive"
+        try bare.write(path, "#!/bin/sh\n" + script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bare.path + "/" + path)
+    }
+
+    func remoteRef(_ ref: String) throws -> String {
+        try source.git(["ls-remote", "--refs", "origin", ref])
+    }
+}
+
+@Test func coordinatedReleaseWaitsAcrossCheckoutsAndIgnoresOtherAppIDs() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+
+    let owner = try await RemoteReleaseLock.acquire(for: fixture.entry)
+    #expect(try fixture.remoteRef(owner.ref) == "\(owner.tip)\t\(owner.ref)")
+    #expect(try fixture.source.git(["ls-tree", owner.tip]).isEmpty)
+    #expect(try fixture.source.git(["rev-list", "--count", owner.tip]) == "1")
+
+    var otherApp = fixture.peer
+    otherApp.asc.appId = "2"
+    let independent = try await RemoteReleaseLock.acquire(for: otherApp)
+    #expect(independent.ref != owner.ref)
+    try await independent.release()
+
+    let waiting = CollectedLines()
+    let contender = Task {
+        try await RemoteReleaseLock.acquire(for: fixture.peer, wait: .seconds(15), poll: .milliseconds(50)) {
+            waiting.append($0)
+        }
+    }
+    let deadline = ContinuousClock().now + .seconds(10)
+    while waiting.all.isEmpty, ContinuousClock().now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(waiting.all.count == 1)
+    try await owner.release()
+    let next = try await contender.value
+    #expect(next.waited)
+    #expect(next.tip != owner.tip)
+    await #expect(throws: RemoteReleaseLock.Failure.self) { try await owner.release() }
+    await #expect(throws: RemoteReleaseLock.Failure.self) { try await owner.verifyOwnership() }
+    try await next.verifyOwnership()
+    try await next.release()
+    #expect(try fixture.remoteRef(next.ref).isEmpty)
+}
+
+@Test func simultaneousCreateRaceWaitsForWinningOwner() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    // Both receive-pack processes enter this hook before either can update the ref.
+    try fixture.hook("""
+        read old new ref
+        case "$old" in *[!0]*) exit 0;; esac
+        mkdir -p race
+        mkdir "race/$$"
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            set -- race/*
+            if [ "$#" -ge 2 ]; then exit 0; fi
+            sleep 0.1
+        done
+        exit 1
+        """)
+    let waiting = CollectedLines()
+    let completed = CollectedLines()
+    let first = Task {
+        let lock = try await RemoteReleaseLock.acquire(for: fixture.entry, wait: .seconds(12), poll: .milliseconds(50)) {
+            waiting.append($0)
+        }
+        completed.append(lock.tip)
+        return lock
+    }
+    let second = Task {
+        let lock = try await RemoteReleaseLock.acquire(for: fixture.peer, wait: .seconds(12), poll: .milliseconds(50)) {
+            waiting.append($0)
+        }
+        completed.append(lock.tip)
+        return lock
+    }
+    let deadline = ContinuousClock().now + .seconds(8)
+    while (completed.all.isEmpty || waiting.all.isEmpty), ContinuousClock().now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    let winner = try #require(completed.all.first)
+    #expect(completed.all.count == 1)
+    #expect(waiting.all.count == 1)
+    try fixture.source.git(["push", "-q", "--force-with-lease=refs/heads/shipyard/release-lock/1:\(winner)",
+                            "origin", ":refs/heads/shipyard/release-lock/1"])
+    let owners = try await [first.value, second.value]
+    let next = try #require(owners.first(where: { $0.waited }))
+    try await next.release()
+    #expect(try fixture.remoteRef(next.ref).isEmpty)
+}
+
+@Test func coordinatedReleaseFailsClosedOnTimeoutCancellationAndDeniedPush() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    let owner = try await RemoteReleaseLock.acquire(for: fixture.entry)
+    await #expect(throws: RemoteReleaseLock.Failure.self) {
+        try await RemoteReleaseLock.acquire(for: fixture.peer, wait: .seconds(1), poll: .milliseconds(50))
+    }
+    let waiter = Task { try await RemoteReleaseLock.acquire(for: fixture.peer) }
+    try await Task.sleep(for: .milliseconds(400))
+    waiter.cancel()
+    await #expect(throws: CancellationError.self) { try await waiter.value }
+    try await owner.verifyOwnership()
+    try await owner.release()
+
+    try fixture.hook("exit 1\n")
+    await #expect(throws: RemoteReleaseLock.Failure.self) {
+        try await RemoteReleaseLock.acquire(for: fixture.entry)
+    }
+    #expect(try fixture.remoteRef(owner.ref).isEmpty)
+}
+
+@Test func coordinatedShipRetryAndResumeFailBeforePlanningWhenOriginDeniesOwnership() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    try fixture.hook("exit 1\n")
+    let base = URL(fileURLWithPath: fixture.bare.path + "/runs")
+    let plans = CollectedLines()
+    let observer = ReleaseObserver(onPlan: { _ in plans.append("planned") })
+
+    for (mode, retry, build): (RunMode, Bool, Int?) in [(.ship, false, nil), (.ship, true, nil), (.resume, false, 4)] {
+        let options = ReleaseOptions(resumeBuildNumber: build, retryFailedRun: retry, runStoreBase: base)
+        await #expect(throws: RemoteReleaseLock.Failure.self) {
+            try await ReleaseEngine.execute(entry: fixture.entry, mode: mode, options: options, observer: observer)
+        }
+        let run = try #require(RunStore.loadLatest(appName: fixture.entry.name, base: base))
+        #expect(run.failedStep == .preflight)
+        #expect(run.completedSteps.isEmpty)
+    }
+    #expect(plans.all.isEmpty)
+}
+
+@Test func coordinatedReleaseRejectsStaleManifestAndRecognizesRemoteBuildEvidence() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    let repo = fixture.source
+    let entry = fixture.entry
+    var stale = entry
+    stale.coordinateReleases = nil
+    let initial = try GitQueue.releaseRevision(for: entry)
+    #expect(throws: RemoteReleaseLock.Failure.self) { try ReleaseEngine.coordinatedEntry(local: stale, at: initial) }
+    stale = entry
+    stale.asc.appId = "2"
+    #expect(throws: RemoteReleaseLock.Failure.self) { try ReleaseEngine.coordinatedEntry(local: stale, at: initial) }
+
+    let lock = try await RemoteReleaseLock.acquire(for: entry)
+    var snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == nil)
+
+    try repo.write("apple/Build.xcconfig", "CURRENT_PROJECT_VERSION = 5\nMARKETING_VERSION = 1.0\n")
+    try repo.commit(GitQueue.uploadMessage(build: 5, archive: initial, previousBase: ""))
+    try repo.git(["push", "-q", "origin", "main"])
+    snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == 5)
+
+    try repo.write("apple/App.swift", "let release = 6\n")
+    let newer = try repo.commit("New unshipped app code")
+    try repo.git(["push", "-q", "origin", "main"])
+    snap = try GitQueue.releaseSnapshot(for: entry, runStoreBase: URL(fileURLWithPath: fixture.bare.path))
+    #expect(try await ReleaseEngine.publishedBuild(for: entry, snapshot: snap, lock: lock) == nil)
+
+    try repo.git(["tag", "testflight/6", newer])
+    #expect(try await lock.publishedTag(build: 6, at: newer) == false)
+    try repo.git(["push", "-q", "origin", "refs/tags/testflight/6"])
+    #expect(try await lock.publishedTag(build: 6, at: newer))
+    #expect(try await lock.publishedTag(build: 6, at: initial) == false)
+    try await lock.release()
+}
+
+@Test func coordinatedReleaseCleansUpIfPushedSettingsChangeDuringAcquisition() async throws {
+    let fixture = try ReleaseOrigin()
+    defer { fixture.remove() }
+    let repo = fixture.source
+    var stale = fixture.entry
+    stale.repoPath = "."
+    stale.coordinateReleases = false
+    try repo.write("release.json", String(decoding: try JSONEncoder().encode(stale), as: UTF8.self))
+    let changed = try repo.commit("Disable coordination while the contender is acquiring")
+    try repo.git(["push", "-q", "origin", "HEAD:refs/heads/changed-config"])
+
+    let hook = "origin.git/hooks/post-receive"
+    try fixture.bare.write(hook, """
+        #!/bin/sh
+        read old new ref
+        case "$ref:$new" in
+            refs/heads/shipyard/release-lock/1:*)
+                case "$new" in
+                    *[!0]*) git update-ref refs/heads/main \(changed) ;;
+                esac
+                ;;
+        esac
+        """)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.bare.path + "/" + hook)
+    let base = URL(fileURLWithPath: fixture.bare.path + "/runs")
+    let logs = CollectedLines()
+    let observer = ReleaseObserver(onLog: { logs.append($0) })
+    await #expect(throws: RemoteReleaseLock.Failure.self) {
+        try await ReleaseEngine.execute(entry: fixture.entry, mode: .ship, options: ReleaseOptions(runStoreBase: base),
+                                        observer: observer)
+    }
+    #expect(logs.all.contains { $0.hasPrefix("Acquired refs/heads/shipyard/release-lock/1") })
+    #expect(logs.all.contains("Released refs/heads/shipyard/release-lock/1."))
+    #expect(try fixture.remoteRef("refs/heads/shipyard/release-lock/1").isEmpty)
+    let run = try #require(RunStore.loadLatest(appName: fixture.entry.name, base: base))
+    #expect(run.failedStep == .preflight)
+    #expect(run.error?.contains("Local and pushed release coordination settings differ") == true)
+}
